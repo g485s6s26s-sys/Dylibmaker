@@ -1,26 +1,22 @@
-#import <Foundation/Foundation.h>
-#import <mach-o/dyld.h>
-#import <mach-o/dyld_images.h>
-#import <mach-o/loader.h>
-#import <mach/mach.h>
-#import <ptrace.h>
-#import <dlfcn.h>
-#import <sys/stat.h>
-#import <sys/sysctl.h>
-#import <string.h>
-#import <stdio.h>
-#import <stdlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#include <ptrace.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+
+#include "fishhook.h"
 
 // ======= الإعدادات =======
 // اسم مكتبتك (بدون .dylib) اللي تبي تخفيها
 static const char *kTargetLib = "KrAez";
 // الاسم المموه اللي نرجعه بدل اسم مكتبتك
 static const char *kFakeLibPath = "/System/Library/Frameworks/AppSupport.framework/AppSupport";
-// =========================
-
-// ======= دوال fishhook (يجب إضافتها للمشروع) =======
-extern "C" int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel);
-// ==============================================
 
 // ======= 1. اعتراض دوال dyld =======
 static uint32_t (*orig_dyld_image_count)(void) = NULL;
@@ -38,12 +34,10 @@ static const char* my_dyld_get_image_name(uint32_t idx) {
 
 static const struct mach_header* (*orig_dyld_get_image_header)(uint32_t idx) = NULL;
 static const struct mach_header* my_dyld_get_image_header(uint32_t idx) {
-    // إذا الحماية فحصت الهيدر، نرجع هيدر إطار نظام بدل مكتبتنا
     const struct mach_header *h = orig_dyld_get_image_header ? orig_dyld_get_image_header(idx) : NULL;
     if (h && orig_dyld_get_image_name) {
         const char *n = orig_dyld_get_image_name(idx);
         if (n && strstr(n, kTargetLib)) {
-            // نرجع هيدر أول مكتبة نظامية
             return orig_dyld_get_image_header(0);
         }
     }
@@ -52,7 +46,6 @@ static const struct mach_header* my_dyld_get_image_header(uint32_t idx) {
 
 static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t idx) = NULL;
 static intptr_t my_dyld_get_image_vmaddr_slide(uint32_t idx) {
-    // نرجع 0 لمكتبتنا عشان نخفي الإزاحة
     if (orig_dyld_get_image_name) {
         const char *n = orig_dyld_get_image_name(idx);
         if (n && strstr(n, kTargetLib)) return 0;
@@ -72,7 +65,6 @@ static int my_dladdr(const void *addr, Dl_info *info) {
 // ======= 2. اعتراض dlsym / dlopen =======
 static void* (*orig_dlsym)(void*, const char*) = NULL;
 static void* my_dlsym(void *handle, const char *sym) {
-    // نمنع أي فحص يدور على رموز مكتبتنا (لو فيه)
     if (sym && strstr(sym, kTargetLib)) return NULL;
     return orig_dlsym ? orig_dlsym(handle, sym) : NULL;
 }
@@ -90,7 +82,7 @@ static int my_ptrace(int request, pid_t pid, caddr_t addr, int data) {
     return orig_ptrace ? orig_ptrace(request, pid, addr, data) : 0;
 }
 
-// ======= 4. اعتراض stat / lstat لإخفاء ملف المكتبة على القرص =======
+// ======= 4. اعتراض stat / lstat =======
 static int (*orig_stat)(const char *path, struct stat *buf) = NULL;
 static int my_stat(const char *path, struct stat *buf) {
     if (path && strstr(path, kTargetLib)) {
@@ -109,27 +101,19 @@ static int my_lstat(const char *path, struct stat *buf) {
     return orig_lstat ? orig_lstat(path, buf) : -1;
 }
 
-// ======= 5. اعتراض sysctl (فحص debuggability / flags) =======
+// ======= 5. اعتراض sysctl =======
 static int (*orig_sysctl)(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
 static int my_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     int r = orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
-    if (r == 0 && name && namelen >= 2 && name[0] == CTL_KERN && name[1] == KERN_PROC) {
-        // نعدل القيم عشان نخفي أي debug flags
-        if (oldp) {
-            // يمكن تعديلها حسب الحاجة
-        }
-    }
     return r;
 }
 
 // ======= التشغيل التلقائي =======
 __attribute__((constructor))
 static void stealth_init(void) {
-    // 1. اعتراض ptrace
     struct rebinding ptrace_rebind = {"ptrace", (void*)my_ptrace, (void**)&orig_ptrace};
     rebind_symbols(&ptrace_rebind, 1);
 
-    // 2. اعتراض دوال dyld
     struct rebinding dyld_rebinds[] = {
         {"_dyld_image_count", (void*)my_dyld_image_count, (void**)&orig_dyld_image_count},
         {"_dyld_get_image_name", (void*)my_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
@@ -139,21 +123,18 @@ static void stealth_init(void) {
     };
     rebind_symbols(dyld_rebinds, sizeof(dyld_rebinds)/sizeof(dyld_rebinds[0]));
 
-    // 3. اعتراض dlsym/dlopen
     struct rebinding dl_rebinds[] = {
         {"dlsym", (void*)my_dlsym, (void**)&orig_dlsym},
         {"dlopen", (void*)my_dlopen, (void**)&orig_dlopen},
     };
     rebind_symbols(dl_rebinds, sizeof(dl_rebinds)/sizeof(dl_rebinds[0]));
 
-    // 4. اعتراض stat/lstat
     struct rebinding stat_rebinds[] = {
         {"stat", (void*)my_stat, (void**)&orig_stat},
         {"lstat", (void*)my_lstat, (void**)&orig_lstat},
     };
     rebind_symbols(stat_rebinds, sizeof(stat_rebinds)/sizeof(stat_rebinds[0]));
 
-    // 5. اعتراض sysctl
     struct rebinding sysctl_rebind = {"sysctl", (void*)my_sysctl, (void**)&orig_sysctl};
     rebind_symbols(&sysctl_rebind, 1);
 }
