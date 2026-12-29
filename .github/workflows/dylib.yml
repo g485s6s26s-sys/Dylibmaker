@@ -8,7 +8,7 @@ on:
       dylib_name:
         description: "Output .dylib name (without extension)"
         required: false
-        default: "tweak"
+        default: "StealthGuard"
 
 jobs:
   build:
@@ -21,76 +21,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Find source files
-        id: src
-        run: |
-          # Look for source files in repo root
-          SRC=""
-          for f in *.c *.cpp *.m *.mm; do
-            if [ -f "$f" ]; then
-              SRC="$f"
-              break
-            fi
-          done
-          if [ -z "$SRC" ]; then
-            echo "::error::No source file found. Add a .c, .cpp, .m, or .mm file to the repo root."
-            exit 1
-          fi
-          echo "source=$SRC" >> "$GITHUB_OUTPUT"
-          echo "Found source: $SRC"
-
       - name: Compile .dylib for iOS arm64
         run: |
-          SRC="${{ steps.src.outputs.source }}"
-          DYLIB_NAME="${{ github.event.inputs.dylib_name || 'tweak' }}"
-
-          echo "=== Compiling $SRC → $DYLIB_NAME.dylib ==="
-
-          # Get iOS SDK path
+          DYLIB_NAME="${{ github.event.inputs.dylib_name || 'StealthGuard' }}"
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "iOS SDK: $SDK_PATH"
+          echo "=== Compiling tweak.c + fishhook.c → $DYLIB_NAME.dylib ==="
 
-          # Determine compiler and flags based on file extension
-          EXT="${SRC##*.}"
-          if [ "$EXT" = "c" ]; then
-            CC=clang
-            CFLAGS="-x c"
-          elif [ "$EXT" = "cpp" ] || [ "$EXT" = "cc" ] || [ "$EXT" = "cxx" ]; then
-            CC=clang++
-            CFLAGS="-x c++"
-          elif [ "$EXT" = "m" ]; then
-            CC=clang
-            CFLAGS="-x objective-c"
-          elif [ "$EXT" = "mm" ]; then
-            CC=clang++
-            CFLAGS="-x objective-c++"
-          else
-            CC=clang
-            CFLAGS=""
-          fi
-
-          echo "Compiler: $CC"
-          echo "Flags: $CFLAGS"
-
-          # Compile as dynamic library for iOS arm64
-          $CC $CFLAGS \
+          clang -x c \
             -dynamiclib \
-            -arch arm64 \
             -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
+            -I. \
             -std=gnu11 \
             -O2 \
             -fPIC \
+            -fvisibility=hidden \
             -install_name "/usr/lib/$DYLIB_NAME.dylib" \
             -o "$DYLIB_NAME.dylib" \
-            "$SRC"
+            tweak.c fishhook.c
 
           echo "=== Build complete ==="
           file "$DYLIB_NAME.dylib"
           otool -L "$DYLIB_NAME.dylib" | head -10
           echo "Size: $(stat -f%z "$DYLIB_NAME.dylib") bytes"
 
-          # Verify it's a valid Mach-O dylib
           if ! file "$DYLIB_NAME.dylib" | grep -q "dylib"; then
             echo "::error::Output is not a valid .dylib"
             exit 1
@@ -112,11 +67,5 @@ jobs:
           name: dylib Build ${{ github.run_number }}
           body: |
             Compiled .dylib for iOS arm64.
-
-            To use in ESign:
-            1. Download the .dylib
-            2. In ESign, tap your app → Injection
-            3. Select "Inject dylib" → choose this .dylib
-            4. Re-sign and install
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
