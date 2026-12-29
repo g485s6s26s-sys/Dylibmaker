@@ -4,15 +4,10 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      dylib_name:
-        description: "Output .dylib name (without extension)"
-        required: false
-        default: "StealthGuard"
 
 jobs:
   build:
-     runs-on: macos-15
+    runs-on: macos-15
     timeout-minutes: 15
     permissions:
       contents: write
@@ -21,51 +16,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compile .dylib for iOS arm64
+      - name: Compile dylib
         run: |
-          DYLIB_NAME="${{ github.event.inputs.dylib_name || 'StealthGuard' }}"
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "iOS SDK: $SDK_PATH"
-          echo "=== Compiling tweak.c + fishhook.c → $DYLIB_NAME.dylib ==="
-
-          clang -x c \
-            -dynamiclib \
-            -target arm64-apple-ios14.0 \
-            -isysroot "$SDK_PATH" \
-            -I. \
-            -std=gnu11 \
-            -O2 \
-            -fPIC \
-            -fvisibility=hidden \
-            -install_name "/usr/lib/$DYLIB_NAME.dylib" \
-            -o "$DYLIB_NAME.dylib" \
-            tweak.c fishhook.c
-
-          echo "=== Build complete ==="
-          file "$DYLIB_NAME.dylib"
-          otool -L "$DYLIB_NAME.dylib" | head -10
-          echo "Size: $(stat -f%z "$DYLIB_NAME.dylib") bytes"
-
-          if ! file "$DYLIB_NAME.dylib" | grep -q "dylib"; then
-            echo "::error::Output is not a valid .dylib"
-            exit 1
-          fi
-          echo "✓ Valid .dylib compiled"
+          clang -x c -dynamiclib -target arm64-apple-ios14.0 -isysroot "$SDK_PATH" -I. -std=gnu11 -O2 -fPIC -fvisibility=hidden -install_name "/usr/lib/StealthGuard.dylib" -o StealthGuard.dylib tweak.c fishhook.c
+          file StealthGuard.dylib
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: dylib
-          path: "*.dylib"
-          retention-days: 30
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: "*.dylib"
-          tag_name: dylib-v${{ github.run_number }}
-          name: dylib Build ${{ github.run_number }}
-          body: |
-            Compiled .dylib for iOS arm64.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          path: StealthGuard.dylib
